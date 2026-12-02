@@ -1,6 +1,5 @@
 import csv
 import datetime
-import io
 import re
 import unicodedata
 import warnings
@@ -49,7 +48,7 @@ def limpiar_monto(val):
   val_str = val_str.replace(".", "").replace(",", ".")
   try:
     return float(val_str)
-  except:
+  except Exception:
     return 0.0
 
 
@@ -61,7 +60,7 @@ def convertir_a_fecha(val):
   if isinstance(val, (int, float)):
     try:
       return pd.to_datetime(val, unit="D", origin="1899-12-30")
-    except:
+    except Exception:
       return pd.NaT
   dt = pd.to_datetime(val, dayfirst=True, errors="coerce")
   if pd.isna(dt):
@@ -104,6 +103,28 @@ def limpiar_nombre_deudor(val):
   ):
     return ""
   return txt
+
+
+def corregir_fecha_digitada(dt, fecha_ref):
+  """Corrige fechas con mes o año desfasado respecto al corte real y devuelve (fecha_corregida, detalle_alerta)."""
+  if pd.isna(dt):
+    return dt, ""
+  ref_year = fecha_ref.year
+  ref_month = fecha_ref.month
+
+  meses_diff = (ref_year - dt.year) * 12 + (ref_month - dt.month)
+  if meses_diff >= 2 or meses_diff < 0:
+    dia_seguro = min(dt.day, 28) if dt.day > 28 else dt.day
+    try:
+      corregida = pd.Timestamp(year=ref_year, month=ref_month, day=dt.day)
+    except ValueError:
+      corregida = pd.Timestamp(year=ref_year, month=ref_month, day=dia_seguro)
+    alerta = (
+        f"Fecha digitada corregida: {formatear_fecha_ui(dt)} ->"
+        f" {formatear_fecha_ui(corregida)}"
+    )
+    return corregida, alerta
+  return dt, ""
 
 
 # --- CARGAR HISTÓRICO CSV ---
@@ -236,7 +257,7 @@ def cargar_historico_csv(file_obj):
         & (df["Fecha_DT"].notna())
         & (df["Fecha_DT"].dt.year >= 2026)
     ].copy()
-  except Exception as e:
+  except Exception:
     return pd.DataFrame()
 
 
@@ -409,6 +430,17 @@ def cargar_anexo_excel(file_obj):
     return pd.DataFrame()
 
 
+def anexar_nota_motivo(motivo_actual, nota):
+  base = str(motivo_actual).strip() if pd.notna(motivo_actual) else ""
+  if not nota:
+    return base
+  if not base or base.lower() in ["none", "nan"]:
+    return nota
+  if nota in base:
+    return base
+  return f"{base} | {nota}"
+
+
 # --- MOTOR DE AUDITORÍA POPAYÁN ---
 def procesar_archivos(file_hist, file_anexo):
   if file_anexo is None:
@@ -438,23 +470,92 @@ def procesar_archivos(file_hist, file_anexo):
         pd.DataFrame(),
     )
 
-  fechas_validas = df_anexo["Fecha_DT"].dropna()
-  fecha_dia_actual = (
-      fechas_validas.max()
-      if not fechas_validas.empty
-      else pd.Timestamp("2026-11-24")
+  fechas_anexo = df_anexo["Fecha_DT"].dropna()
+  fechas_hist = (
+      df_hist["Fecha_DT"].dropna()
+      if not df_hist.empty
+      else pd.Series(dtype="datetime64[ns]")
   )
+
+  candidatas = []
+  if not fechas_anexo.empty:
+    candidatas.append(fechas_anexo.max())
+  if not fechas_hist.empty:
+    candidatas.append(fechas_hist.max())
+
+  fecha_dia_actual = (
+      max(candidatas) if candidatas else pd.Timestamp("2026-12-01")
+  )
+
+  # Corregir fechas mal digitadas y dejar trazabilidad visible en Motivo
+  alertas_fechas = []
+  fechas_anexo_corr = []
+  motivos_anexo_corr = []
+  for dt, mot in zip(df_anexo["Fecha_DT"], df_anexo["Motivo_OK"]):
+    dt_c, alerta = corregir_fecha_digitada(dt, fecha_dia_actual)
+    fechas_anexo_corr.append(dt_c)
+    if alerta:
+      alertas_fechas.append(alerta)
+      motivos_anexo_corr.append(anexar_nota_motivo(mot, alerta))
+    else:
+      motivos_anexo_corr.append(mot)
+
+  df_anexo["Fecha_DT"] = fechas_anexo_corr
+  df_anexo["Fecha_Str"] = df_anexo["Fecha_DT"].dt.strftime("%Y-%m-%d").fillna("")
+  df_anexo["Fecha_UI"] = df_anexo["Fecha_DT"].apply(formatear_fecha_ui)
+  df_anexo["Motivo_OK"] = motivos_anexo_corr
+
+  if not df_hist.empty:
+    fechas_hist_corr = []
+    motivos_hist_corr = []
+    for dt, mot in zip(df_hist["Fecha_DT"], df_hist["Motivo_OK"]):
+      dt_c, alerta = corregir_fecha_digitada(dt, fecha_dia_actual)
+      fechas_hist_corr.append(dt_c)
+      if alerta:
+        alertas_fechas.append(alerta)
+        motivos_hist_corr.append(anexar_nota_motivo(mot, alerta))
+      else:
+        motivos_hist_corr.append(mot)
+
+    df_hist["Fecha_DT"] = fechas_hist_corr
+    df_hist["Fecha_Str"] = df_hist["Fecha_DT"].dt.strftime("%Y-%m-%d").fillna("")
+    df_hist["Fecha_UI"] = df_hist["Fecha_DT"].apply(formatear_fecha_ui)
+    df_hist["Motivo_OK"] = motivos_hist_corr
+
+  fechas_anexo_validas = df_anexo["Fecha_DT"].dropna()
+  if not fechas_anexo_validas.empty:
+    fecha_dia_actual = fechas_anexo_validas.max()
+
+  # Deduplicar entradas exactas
+  df_anexo = df_anexo.drop_duplicates(
+      subset=[
+          "Deudor_SAP_OK",
+          "Fecha_Str",
+          "Valor_Faltante_Num",
+          "Saldo_Num",
+          "Motivo_OK",
+      ]
+  ).copy()
+  if not df_hist.empty:
+    df_hist = df_hist.drop_duplicates(
+        subset=[
+            "Deudor_SAP_OK",
+            "Fecha_Str",
+            "Valor_Faltante_Num",
+            "Saldo_Num",
+            "Motivo_OK",
+        ]
+    ).copy()
 
   # 1. NUEVOS FALTANTES: Registros del día actual exacto
   es_dia_actual = df_anexo["Fecha_DT"].dt.date == fecha_dia_actual.date()
   nuevos = df_anexo[es_dia_actual].copy()
-
   anteriores_anexo = df_anexo[~es_dia_actual].copy()
 
   # 2. PENDIENTES ACTIVOS: Días anteriores con saldo > 0
   pendientes = anteriores_anexo[anteriores_anexo["Saldo_Num"] > 0.01].copy()
 
-  # Diccionario maestro de nombres por SAP (priorizando el anexo y luego el histórico)
+  # Diccionario maestro de nombres por SAP
   diccionario_nombres = {}
   if not df_hist.empty:
     for _, r in df_hist.iterrows():
@@ -464,7 +565,7 @@ def procesar_archivos(file_hist, file_anexo):
     if r["Nombre_Deudor_OK"] and r["Deudor_SAP_OK"]:
       diccionario_nombres[str(r["Deudor_SAP_OK"])] = r["Nombre_Deudor_OK"]
 
-  # Mapa de montos históricos pendientes por (SAP, Fecha) para identificar abonos/restas
+  # Detectar abonos o restas sobre pendientes activos comparando contra histórico
   mapa_hist_montos = {}
   if not df_hist.empty:
     for _, r in df_hist[df_hist["Saldo_Num"] > 0].iterrows():
@@ -476,13 +577,13 @@ def procesar_archivos(file_hist, file_anexo):
       )
       mapa_hist_montos.setdefault(k, []).append(monto_ref)
 
-  # Enriquecer pendientes activos cuando provienen de un abono o resta sobre un saldo histórico mayor
   if not pendientes.empty and mapa_hist_montos:
     for idx, row in pendientes.iterrows():
       k = (str(row["Deudor_SAP_OK"]), row["Fecha_Str"])
       saldo_actual = float(row["Saldo_Num"])
-      candidatos_hist = mapa_hist_montos.get(k, [])
-      mayores = [m for m in candidatos_hist if m > saldo_actual + 0.01]
+      mayores = [
+          m for m in mapa_hist_montos.get(k, []) if m > saldo_actual + 0.01
+      ]
       if mayores:
         valor_inicial = max(mayores)
         abono_calculado = max(0.0, valor_inicial - saldo_actual)
@@ -490,46 +591,78 @@ def procesar_archivos(file_hist, file_anexo):
         pendientes.at[idx, "Abonos_Num"] = (
             float(row["Abonos_Num"]) + abono_calculado
         )
-        mot_base = str(row["Motivo_OK"]).strip()
         aviso_abono = (
             f"Abono/ajuste aplicado (${int(round(abono_calculado)):,})"
         )
-        pendientes.at[idx, "Motivo_OK"] = (
-            f"{mot_base} | {aviso_abono}" if mot_base else aviso_abono
+        pendientes.at[idx, "Motivo_OK"] = anexar_nota_motivo(
+            row["Motivo_OK"], aviso_abono
         )
 
-  # 3. FALTANTES SALDADOS / PAGADOS:
+  # Llaves de registros activos hoy (exclusión mutua para que no aparezcan en saldados)
+  llaves_activas_sap_fecha = set(
+      zip(pendientes["Deudor_SAP_OK"].astype(str), pendientes["Fecha_Str"])
+  )
+  llaves_activas_exactas = set(
+      zip(
+          pendientes["Deudor_SAP_OK"].astype(str),
+          pendientes["Fecha_Str"],
+          pendientes["Saldo_Num"].round(2),
+      )
+  )
+  claves_anexo_sap_fecha = set(
+      zip(df_anexo["Deudor_SAP_OK"].astype(str), df_anexo["Fecha_Str"])
+  )
+
+  # 3. FALTANTES SALDADOS / PAGADOS
   saldados_anexo = anteriores_anexo[anteriores_anexo["Saldo_Num"] <= 0.01].copy()
 
   saldados_historicos = pd.DataFrame()
   if not df_hist.empty:
     pendientes_hist = df_hist[df_hist["Saldo_Num"] > 0].copy()
-
-    conteo_anexo_hoy = {}
-    for sap_k, f_k in zip(
-        df_anexo["Deudor_SAP_OK"].astype(str), df_anexo["Fecha_Str"]
-    ):
-      conteo_anexo_hoy[(sap_k, f_k)] = (
-          conteo_anexo_hoy.get((sap_k, f_k), 0) + 1
-      )
-
-    usados_en_anexo = {}
     saldados_list = []
     for _, row in pendientes_hist.iterrows():
       sap_key = str(row["Deudor_SAP_OK"])
       f_str = row["Fecha_Str"]
-      key = (sap_key, f_str)
+      saldo_key = round(float(row["Saldo_Num"]), 2)
 
-      disponibles = conteo_anexo_hoy.get(key, 0) - usados_en_anexo.get(key, 0)
-      if disponibles > 0:
-        usados_en_anexo[key] = usados_en_anexo.get(key, 0) + 1
-      else:
+      if (sap_key, f_str) in llaves_activas_sap_fecha or (
+          sap_key,
+          f_str,
+          saldo_key,
+      ) in llaves_activas_exactas:
+        continue
+
+      if (sap_key, f_str) not in claves_anexo_sap_fecha:
         saldados_list.append(row)
 
     if saldados_list:
       saldados_historicos = pd.DataFrame(saldados_list)
 
   saldados = pd.concat([saldados_anexo, saldados_historicos], ignore_index=True)
+  if not saldados.empty:
+    saldados = saldados.drop_duplicates(
+        subset=[
+            "Deudor_SAP_OK",
+            "Fecha_Str",
+            "Valor_Faltante_Num",
+            "Saldo_Num",
+        ]
+    ).copy()
+    saldados = saldados[
+        ~saldados.apply(
+            lambda r: (
+                (str(r["Deudor_SAP_OK"]), r["Fecha_Str"])
+                in llaves_activas_sap_fecha
+                or (
+                    str(r["Deudor_SAP_OK"]),
+                    r["Fecha_Str"],
+                    round(float(r["Saldo_Num"]), 2),
+                )
+                in llaves_activas_exactas
+            ),
+            axis=1,
+        )
+    ].copy()
 
   for df_temp in [nuevos, pendientes, saldados]:
     if not df_temp.empty:
@@ -602,11 +735,31 @@ def procesar_archivos(file_hist, file_anexo):
   )
   tot_omitidos = 0
 
-  m_str = f"## 🥤 **AUDITORÍA DE FALTANTES - POPAYÁN**\n\n"
-  m_str += f"- 🔴 **Nuevos Faltantes (Día Actual - {formatear_fecha_ui(fecha_dia_actual)}):** {len(nuevos)} registro(s) | **${int(tot_nuevos):,}**\n"
-  m_str += f"- 🟢 **Faltantes Saldados / Pagados:** {len(saldados)} registro(s) | **${int(tot_saldados):,}**\n"
-  m_str += f"- 🟣 **Pendientes Activos (Días Anteriores):** {len(pendientes)} registro(s) | **${int(tot_pendientes):,}**\n"
-  m_str += f"- ⚠️ **Omitidos en Anexo:** {len(omitidos)} registro(s) | **${int(tot_omitidos):,}**\n"
+  m_str = "## 🥤 **AUDITORÍA DE FALTANTES - POPAYÁN**\n\n"
+  m_str += (
+      f"- 🔴 **Nuevos Faltantes (Día Actual -"
+      f" {formatear_fecha_ui(fecha_dia_actual)}):** {len(nuevos)} registro(s)"
+      f" | **${int(tot_nuevos):,}**\n"
+  )
+  m_str += (
+      f"- 🟢 **Faltantes Saldados / Pagados:** {len(saldados)} registro(s) |"
+      f" **${int(tot_saldados):,}**\n"
+  )
+  m_str += (
+      f"- 🟣 **Pendientes Activos (Días Anteriores):** {len(pendientes)}"
+      f" registro(s) | **${int(tot_pendientes):,}**\n"
+  )
+  m_str += (
+      f"- ⚠️ **Omitidos en Anexo:** {len(omitidos)} registro(s) |"
+      f" **${int(tot_omitidos):,}**\n"
+  )
+  if alertas_fechas:
+    resumen_alertas = ", ".join(sorted(set(alertas_fechas)))
+    m_str += (
+        f"\n> 🛠️ *Trazabilidad de digitación:* Se normalizaron"
+        f" {len(alertas_fechas)} fecha(s) fuera de rango ({resumen_alertas})."
+        " Revisa la columna **Motivo** en las tablas para ver el detalle.\n"
+    )
 
   categorias = [
       "Nuevos Faltantes",
