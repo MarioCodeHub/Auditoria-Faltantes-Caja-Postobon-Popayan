@@ -8,7 +8,6 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-# Configuración de la página de Streamlit
 st.set_page_config(
     page_title="Auditoría de Faltantes - Popayán", page_icon="🥤", layout="wide"
 )
@@ -45,7 +44,19 @@ def limpiar_monto(val):
   val_str = str(val).replace("$", "").replace("-", "0").strip()
   if not val_str or val_str.lower() in ["none", "nan"]:
     return 0.0
-  val_str = val_str.replace(".", "").replace(",", ".")
+  # Formato colombiano: puntos como miles y coma como decimal
+  if "." in val_str and "," in val_str:
+    val_str = val_str.replace(".", "").replace(",", ".")
+  elif "." in val_str:
+    partes = val_str.split(".")
+    if len(partes[-1]) == 3:
+      val_str = val_str.replace(".", "")
+  elif "," in val_str:
+    partes = val_str.split(",")
+    if len(partes[-1]) == 3 and len(partes) == 2:
+      val_str = val_str.replace(",", "")
+    else:
+      val_str = val_str.replace(",", ".")
   try:
     return float(val_str)
   except Exception:
@@ -62,9 +73,10 @@ def convertir_a_fecha(val):
       return pd.to_datetime(val, unit="D", origin="1899-12-30")
     except Exception:
       return pd.NaT
-  dt = pd.to_datetime(val, dayfirst=True, errors="coerce")
+  txt = str(val).strip()
+  dt = pd.to_datetime(txt, dayfirst=True, errors="coerce")
   if pd.isna(dt):
-    dt = pd.to_datetime(val, errors="coerce")
+    dt = pd.to_datetime(txt, errors="coerce")
   return dt
 
 
@@ -103,42 +115,6 @@ def limpiar_nombre_deudor(val):
   ):
     return ""
   return txt
-
-
-def obtener_fecha_corte_real(serie_fechas):
-  """Obtiene la fecha más reciente válida del anexo evitando fechas futuras fuera del corte actual."""
-  validas = serie_fechas.dropna()
-  if validas.empty:
-    return pd.Timestamp("2026-12-01")
-  # Si hay fechas en noviembre/diciembre 2026, priorizar las que no superen el mes máximo natural del corte
-  max_dt = validas.max()
-  # Evitar que una fecha mal digitada en el futuro lejano (> 5 días sobre la moda/mediana) desplace el día de corte
-  mediana_dt = validas.median()
-  cercanas = validas[validas <= mediana_dt + pd.Timedelta(days=15)]
-  if not cercanas.empty:
-    return cercanas.max()
-  return max_dt
-
-
-def corregir_fecha_digitada(dt, fecha_corte):
-  """Si el mes es enero (01) cuando el corte está en noviembre/diciembre, corrige al mes anterior del corte (ej. 30/01/2026 -> 30/11/2026)."""
-  if pd.isna(dt):
-    return dt, ""
-  # Caso típico de digitación: se digita mes 01 (enero) por error en un corte de fin de año
-  if dt.month == 1 and fecha_corte.month in [11, 12]:
-    mes_objetivo = 11 if fecha_corte.month >= 11 else fecha_corte.month
-    anio_objetivo = fecha_corte.year
-    dia_seguro = min(dt.day, 28) if dt.day > 28 else dt.day
-    try:
-      corregida = pd.Timestamp(year=anio_objetivo, month=mes_objetivo, day=dt.day)
-    except ValueError:
-      corregida = pd.Timestamp(year=anio_objetivo, month=mes_objetivo, day=dia_seguro)
-    alerta = (
-        f"Fecha digitada corregida: {formatear_fecha_ui(dt)} ->"
-        f" {formatear_fecha_ui(corregida)}"
-    )
-    return corregida, alerta
-  return dt, ""
 
 
 def anexar_nota_motivo(motivo_actual, nota):
@@ -484,47 +460,7 @@ def procesar_archivos(file_hist, file_anexo):
         pd.DataFrame(),
     )
 
-  fecha_dia_actual = obtener_fecha_corte_real(df_anexo["Fecha_DT"])
-
-  # Corregir fechas de enero mal digitadas en un corte de fin de año (ej. 30/01/2026 -> 30/11/2026)
-  alertas_fechas = []
-  fechas_anexo_corr = []
-  motivos_anexo_corr = []
-  for dt, mot in zip(df_anexo["Fecha_DT"], df_anexo["Motivo_OK"]):
-    dt_c, alerta = corregir_fecha_digitada(dt, fecha_dia_actual)
-    fechas_anexo_corr.append(dt_c)
-    if alerta:
-      alertas_fechas.append(alerta)
-      motivos_anexo_corr.append(anexar_nota_motivo(mot, alerta))
-    else:
-      motivos_anexo_corr.append(mot)
-
-  df_anexo["Fecha_DT"] = fechas_anexo_corr
-  df_anexo["Fecha_Str"] = df_anexo["Fecha_DT"].dt.strftime("%Y-%m-%d").fillna("")
-  df_anexo["Fecha_UI"] = df_anexo["Fecha_DT"].apply(formatear_fecha_ui)
-  df_anexo["Motivo_OK"] = motivos_anexo_corr
-
-  if not df_hist.empty:
-    fechas_hist_corr = []
-    motivos_hist_corr = []
-    for dt, mot in zip(df_hist["Fecha_DT"], df_hist["Motivo_OK"]):
-      dt_c, alerta = corregir_fecha_digitada(dt, fecha_dia_actual)
-      fechas_hist_corr.append(dt_c)
-      if alerta:
-        alertas_fechas.append(alerta)
-        motivos_hist_corr.append(anexar_nota_motivo(mot, alerta))
-      else:
-        motivos_hist_corr.append(mot)
-
-    df_hist["Fecha_DT"] = fechas_hist_corr
-    df_hist["Fecha_Str"] = df_hist["Fecha_DT"].dt.strftime("%Y-%m-%d").fillna("")
-    df_hist["Fecha_UI"] = df_hist["Fecha_DT"].apply(formatear_fecha_ui)
-    df_hist["Motivo_OK"] = motivos_hist_corr
-
-  # Recalcular fecha actual del anexo ya corregida, evitando fechas futuras artificiales
-  fecha_dia_actual = obtener_fecha_corte_real(df_anexo["Fecha_DT"])
-
-  # Deduplicar entradas exactas
+  # Deduplicar entradas exactas sin modificar fechas
   df_anexo = df_anexo.drop_duplicates(
       subset=[
           "Deudor_SAP_OK",
@@ -544,6 +480,13 @@ def procesar_archivos(file_hist, file_anexo):
             "Motivo_OK",
         ]
     ).copy()
+
+  fechas_validas = df_anexo["Fecha_DT"].dropna()
+  fecha_dia_actual = (
+      fechas_validas.max()
+      if not fechas_validas.empty
+      else pd.Timestamp("2026-12-01")
+  )
 
   # 1. NUEVOS FALTANTES: Registros del día actual exacto
   es_dia_actual = df_anexo["Fecha_DT"].dt.date == fecha_dia_actual.date()
@@ -596,15 +539,18 @@ def procesar_archivos(file_hist, file_anexo):
             row["Motivo_OK"], aviso_abono
         )
 
-  # Llaves de registros activos hoy (exclusión mutua para que no aparezcan en saldados)
-  llaves_activas_sap_fecha = set(
-      zip(pendientes["Deudor_SAP_OK"].astype(str), pendientes["Fecha_Str"])
-  )
-  llaves_activas_exactas = set(
+  # Conjunto de registros activos o nuevos (exclusión mutua para que no aparezcan en saldados)
+  claves_excluidas_sap_fecha = set(
       zip(
-          pendientes["Deudor_SAP_OK"].astype(str),
-          pendientes["Fecha_Str"],
-          pendientes["Saldo_Num"].round(2),
+          pd.concat([nuevos, pendientes])["Deudor_SAP_OK"].astype(str),
+          pd.concat([nuevos, pendientes])["Fecha_Str"],
+      )
+  )
+  claves_excluidas_exactas = set(
+      zip(
+          pd.concat([nuevos, pendientes])["Deudor_SAP_OK"].astype(str),
+          pd.concat([nuevos, pendientes])["Fecha_Str"],
+          pd.concat([nuevos, pendientes])["Saldo_Num"].round(2),
       )
   )
   claves_anexo_sap_fecha = set(
@@ -623,11 +569,11 @@ def procesar_archivos(file_hist, file_anexo):
       f_str = row["Fecha_Str"]
       saldo_key = round(float(row["Saldo_Num"]), 2)
 
-      if (sap_key, f_str) in llaves_activas_sap_fecha or (
+      if (sap_key, f_str) in claves_excluidas_sap_fecha or (
           sap_key,
           f_str,
           saldo_key,
-      ) in llaves_activas_exactas:
+      ) in claves_excluidas_exactas:
         continue
 
       if (sap_key, f_str) not in claves_anexo_sap_fecha:
@@ -650,13 +596,13 @@ def procesar_archivos(file_hist, file_anexo):
         ~saldados.apply(
             lambda r: (
                 (str(r["Deudor_SAP_OK"]), r["Fecha_Str"])
-                in llaves_activas_sap_fecha
+                in claves_excluidas_sap_fecha
                 or (
                     str(r["Deudor_SAP_OK"]),
                     r["Fecha_Str"],
                     round(float(r["Saldo_Num"]), 2),
                 )
-                in llaves_activas_exactas
+                in claves_excluidas_exactas
             ),
             axis=1,
         )
@@ -751,13 +697,6 @@ def procesar_archivos(file_hist, file_anexo):
       f"- ⚠️ **Omitidos en Anexo:** {len(omitidos)} registro(s) |"
       f" **${int(tot_omitidos):,}**\n"
   )
-  if alertas_fechas:
-    resumen_alertas = ", ".join(sorted(set(alertas_fechas)))
-    m_str += (
-        f"\n> 🛠️ *Trazabilidad de digitación:* Se normalizaron"
-        f" {len(alertas_fechas)} fecha(s) fuera de rango ({resumen_alertas})."
-        " Revisa la columna **Motivo** en las tablas para ver el detalle.\n"
-    )
 
   categorias = [
       "Nuevos Faltantes",
