@@ -105,26 +105,51 @@ def limpiar_nombre_deudor(val):
   return txt
 
 
-def corregir_fecha_digitada(dt, fecha_ref):
-  """Corrige fechas con mes o año desfasado respecto al corte real y devuelve (fecha_corregida, detalle_alerta)."""
+def obtener_fecha_corte_real(serie_fechas):
+  """Obtiene la fecha más reciente válida del anexo evitando fechas futuras fuera del corte actual."""
+  validas = serie_fechas.dropna()
+  if validas.empty:
+    return pd.Timestamp("2026-12-01")
+  # Si hay fechas en noviembre/diciembre 2026, priorizar las que no superen el mes máximo natural del corte
+  max_dt = validas.max()
+  # Evitar que una fecha mal digitada en el futuro lejano (> 5 días sobre la moda/mediana) desplace el día de corte
+  mediana_dt = validas.median()
+  cercanas = validas[validas <= mediana_dt + pd.Timedelta(days=15)]
+  if not cercanas.empty:
+    return cercanas.max()
+  return max_dt
+
+
+def corregir_fecha_digitada(dt, fecha_corte):
+  """Si el mes es enero (01) cuando el corte está en noviembre/diciembre, corrige al mes anterior del corte (ej. 30/01/2026 -> 30/11/2026)."""
   if pd.isna(dt):
     return dt, ""
-  ref_year = fecha_ref.year
-  ref_month = fecha_ref.month
-
-  meses_diff = (ref_year - dt.year) * 12 + (ref_month - dt.month)
-  if meses_diff >= 2 or meses_diff < 0:
+  # Caso típico de digitación: se digita mes 01 (enero) por error en un corte de fin de año
+  if dt.month == 1 and fecha_corte.month in [11, 12]:
+    mes_objetivo = 11 if fecha_corte.month >= 11 else fecha_corte.month
+    anio_objetivo = fecha_corte.year
     dia_seguro = min(dt.day, 28) if dt.day > 28 else dt.day
     try:
-      corregida = pd.Timestamp(year=ref_year, month=ref_month, day=dt.day)
+      corregida = pd.Timestamp(year=anio_objetivo, month=mes_objetivo, day=dt.day)
     except ValueError:
-      corregida = pd.Timestamp(year=ref_year, month=ref_month, day=dia_seguro)
+      corregida = pd.Timestamp(year=anio_objetivo, month=mes_objetivo, day=dia_seguro)
     alerta = (
         f"Fecha digitada corregida: {formatear_fecha_ui(dt)} ->"
         f" {formatear_fecha_ui(corregida)}"
     )
     return corregida, alerta
   return dt, ""
+
+
+def anexar_nota_motivo(motivo_actual, nota):
+  base = str(motivo_actual).strip() if pd.notna(motivo_actual) else ""
+  if not nota:
+    return base
+  if not base or base.lower() in ["none", "nan"]:
+    return nota
+  if nota in base:
+    return base
+  return f"{base} | {nota}"
 
 
 # --- CARGAR HISTÓRICO CSV ---
@@ -430,17 +455,6 @@ def cargar_anexo_excel(file_obj):
     return pd.DataFrame()
 
 
-def anexar_nota_motivo(motivo_actual, nota):
-  base = str(motivo_actual).strip() if pd.notna(motivo_actual) else ""
-  if not nota:
-    return base
-  if not base or base.lower() in ["none", "nan"]:
-    return nota
-  if nota in base:
-    return base
-  return f"{base} | {nota}"
-
-
 # --- MOTOR DE AUDITORÍA POPAYÁN ---
 def procesar_archivos(file_hist, file_anexo):
   if file_anexo is None:
@@ -470,24 +484,9 @@ def procesar_archivos(file_hist, file_anexo):
         pd.DataFrame(),
     )
 
-  fechas_anexo = df_anexo["Fecha_DT"].dropna()
-  fechas_hist = (
-      df_hist["Fecha_DT"].dropna()
-      if not df_hist.empty
-      else pd.Series(dtype="datetime64[ns]")
-  )
+  fecha_dia_actual = obtener_fecha_corte_real(df_anexo["Fecha_DT"])
 
-  candidatas = []
-  if not fechas_anexo.empty:
-    candidatas.append(fechas_anexo.max())
-  if not fechas_hist.empty:
-    candidatas.append(fechas_hist.max())
-
-  fecha_dia_actual = (
-      max(candidatas) if candidatas else pd.Timestamp("2026-12-01")
-  )
-
-  # Corregir fechas mal digitadas y dejar trazabilidad visible en Motivo
+  # Corregir fechas de enero mal digitadas en un corte de fin de año (ej. 30/01/2026 -> 30/11/2026)
   alertas_fechas = []
   fechas_anexo_corr = []
   motivos_anexo_corr = []
@@ -522,9 +521,8 @@ def procesar_archivos(file_hist, file_anexo):
     df_hist["Fecha_UI"] = df_hist["Fecha_DT"].apply(formatear_fecha_ui)
     df_hist["Motivo_OK"] = motivos_hist_corr
 
-  fechas_anexo_validas = df_anexo["Fecha_DT"].dropna()
-  if not fechas_anexo_validas.empty:
-    fecha_dia_actual = fechas_anexo_validas.max()
+  # Recalcular fecha actual del anexo ya corregida, evitando fechas futuras artificiales
+  fecha_dia_actual = obtener_fecha_corte_real(df_anexo["Fecha_DT"])
 
   # Deduplicar entradas exactas
   df_anexo = df_anexo.drop_duplicates(
