@@ -44,7 +44,6 @@ def limpiar_monto(val):
   val_str = str(val).replace("$", "").replace("-", "0").strip()
   if not val_str or val_str.lower() in ["none", "nan"]:
     return 0.0
-  # Formato colombiano: puntos como miles y coma como decimal
   if "." in val_str and "," in val_str:
     val_str = val_str.replace(".", "").replace(",", ".")
   elif "." in val_str:
@@ -460,7 +459,6 @@ def procesar_archivos(file_hist, file_anexo):
         pd.DataFrame(),
     )
 
-  # Deduplicar entradas exactas sin modificar fechas
   df_anexo = df_anexo.drop_duplicates(
       subset=[
           "Deudor_SAP_OK",
@@ -539,44 +537,56 @@ def procesar_archivos(file_hist, file_anexo):
             row["Motivo_OK"], aviso_abono
         )
 
-  # Conjunto de registros activos o nuevos (exclusión mutua para que no aparezcan en saldados)
-  claves_excluidas_sap_fecha = set(
-      zip(
-          pd.concat([nuevos, pendientes])["Deudor_SAP_OK"].astype(str),
-          pd.concat([nuevos, pendientes])["Fecha_Str"],
-      )
-  )
-  claves_excluidas_exactas = set(
-      zip(
-          pd.concat([nuevos, pendientes])["Deudor_SAP_OK"].astype(str),
-          pd.concat([nuevos, pendientes])["Fecha_Str"],
-          pd.concat([nuevos, pendientes])["Saldo_Num"].round(2),
-      )
-  )
-  claves_anexo_sap_fecha = set(
-      zip(df_anexo["Deudor_SAP_OK"].astype(str), df_anexo["Fecha_Str"])
-  )
+  # Llaves de exclusión por SAP + monto/saldo (sin exigir igualdad de fecha por desfases de digitación)
+  activos_y_nuevos = pd.concat([nuevos, pendientes], ignore_index=True)
+
+  llaves_activas_sap_saldo = set()
+  llaves_activas_sap_valor = set()
+  if not activos_y_nuevos.empty:
+    for _, r in activos_y_nuevos.iterrows():
+      sap_k = str(r["Deudor_SAP_OK"])
+      sal_k = int(round(float(r["Saldo_Num"])))
+      val_k = int(round(float(r["Valor_Faltante_Num"])))
+      llaves_activas_sap_saldo.add((sap_k, sal_k))
+      llaves_activas_sap_valor.add((sap_k, val_k))
+
+  claves_anexo_sap_monto = set()
+  for _, r in df_anexo.iterrows():
+    sap_k = str(r["Deudor_SAP_OK"])
+    claves_anexo_sap_monto.add((sap_k, int(round(float(r["Saldo_Num"])))))
+    claves_anexo_sap_monto.add(
+        (sap_k, int(round(float(r["Valor_Faltante_Num"]))))
+    )
+
+  def es_activo_en_corte(row):
+    sap_k = str(row["Deudor_SAP_OK"])
+    sal_k = int(round(float(row["Saldo_Num"])))
+    val_k = int(round(float(row["Valor_Faltante_Num"])))
+    return (sap_k, sal_k) in llaves_activas_sap_saldo or (
+        sap_k,
+        val_k,
+    ) in llaves_activas_sap_valor
 
   # 3. FALTANTES SALDADOS / PAGADOS
-  saldados_anexo = anteriores_anexo[anteriores_anexo["Saldo_Num"] <= 0.01].copy()
+  saldados_anexo = anteriores_anexo[
+      (anteriores_anexo["Saldo_Num"] <= 0.01)
+      & (~anteriores_anexo.apply(es_activo_en_corte, axis=1))
+  ].copy()
 
   saldados_historicos = pd.DataFrame()
   if not df_hist.empty:
     pendientes_hist = df_hist[df_hist["Saldo_Num"] > 0].copy()
     saldados_list = []
     for _, row in pendientes_hist.iterrows():
-      sap_key = str(row["Deudor_SAP_OK"])
-      f_str = row["Fecha_Str"]
-      saldo_key = round(float(row["Saldo_Num"]), 2)
-
-      if (sap_key, f_str) in claves_excluidas_sap_fecha or (
-          sap_key,
-          f_str,
-          saldo_key,
-      ) in claves_excluidas_exactas:
+      if es_activo_en_corte(row):
         continue
-
-      if (sap_key, f_str) not in claves_anexo_sap_fecha:
+      sap_k = str(row["Deudor_SAP_OK"])
+      sal_k = int(round(float(row["Saldo_Num"])))
+      val_k = int(round(float(row["Valor_Faltante_Num"])))
+      if (sap_k, sal_k) not in claves_anexo_sap_monto and (
+          sap_k,
+          val_k,
+      ) not in claves_anexo_sap_monto:
         saldados_list.append(row)
 
     if saldados_list:
@@ -584,29 +594,14 @@ def procesar_archivos(file_hist, file_anexo):
 
   saldados = pd.concat([saldados_anexo, saldados_historicos], ignore_index=True)
   if not saldados.empty:
+    saldados = saldados[~saldados.apply(es_activo_en_corte, axis=1)].copy()
     saldados = saldados.drop_duplicates(
         subset=[
             "Deudor_SAP_OK",
-            "Fecha_Str",
             "Valor_Faltante_Num",
             "Saldo_Num",
         ]
     ).copy()
-    saldados = saldados[
-        ~saldados.apply(
-            lambda r: (
-                (str(r["Deudor_SAP_OK"]), r["Fecha_Str"])
-                in claves_excluidas_sap_fecha
-                or (
-                    str(r["Deudor_SAP_OK"]),
-                    r["Fecha_Str"],
-                    round(float(r["Saldo_Num"]), 2),
-                )
-                in claves_excluidas_exactas
-            ),
-            axis=1,
-        )
-    ].copy()
 
   for df_temp in [nuevos, pendientes, saldados]:
     if not df_temp.empty:
